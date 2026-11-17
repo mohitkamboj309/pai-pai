@@ -789,6 +789,7 @@ function screenSettings() {
 
       <div class="section-label">${tr('Account', 'Account')}</div>
       <div class="muted" style="margin:0 2px 8px">${tr('Logged in', 'Logged in')}: ${esc(email || '—')}</div>
+      <button class="btn-secondary" id="change-pass" style="width:100%;margin-bottom:8px">🔑 ${tr('Change password', 'Password badlo')}</button>
       <button class="btn-ghost" id="logout">🚪 ${tr('Logout', 'Logout')}</button>
       <div class="center muted mt16">Pai-Pai · v1</div>
     </div>`;
@@ -803,6 +804,7 @@ function screenSettings() {
     $('#exp-csv').onclick = exportCSV;
     $('#sync-now').onclick = async () => { toast(tr('Syncing…', 'Sync…')); await flushQueue(); await loadAll(); refresh(); toast(tr('Done', 'Ho gaya')); };
     $('#activity-log').onclick = openActivityLog;
+    $('#change-pass').onclick = () => openChangePassword(false);
     $('#import-btn').onclick = openImportForm;
     $('#clear-all').onclick = clearAllData;
     const sc = $('#save-cfg');
@@ -1399,6 +1401,38 @@ function openActivityLog() {
   renderHeader();
 }
 
+// Naya password set karo — logged-in user (Settings) ya reset-link (recovery) dono se. updateUser current session se chalta hai.
+function openChangePassword(isRecovery) {
+  const inner = `
+    <h3>🔑 ${isRecovery ? tr('Set a new password', 'Naya password set karo') : tr('Change password', 'Password badlo')}</h3>
+    <p class="muted" style="margin:0 2px 8px">${tr('Enter a new password (at least 6 characters).', 'Naya password daalo (kam se kam 6 character).')}</p>
+    <div class="field"><label>${tr('New password', 'Naya password')}</label><input id="cp-1" type="password" autocomplete="new-password" autocapitalize="off" autocorrect="off" placeholder="${tr('at least 6 characters', 'kam se kam 6 character')}" /></div>
+    <div class="field"><label>${tr('Confirm new password', 'Password dobara')}</label><input id="cp-2" type="password" autocomplete="new-password" autocapitalize="off" autocorrect="off" /></div>
+    <button class="btn-primary" id="cp-save">💾 ${tr('Save password', 'Password save karo')}</button>
+    <button class="btn-ghost" id="cp-cancel">${tr('Cancel', 'Cancel')}</button>`;
+  openSheet(inner, (root) => {
+    root.querySelector('#cp-cancel').onclick = closeSheet;
+    root.querySelector('#cp-save').onclick = async () => {
+      const p1 = root.querySelector('#cp-1').value, p2 = root.querySelector('#cp-2').value;
+      if (!p1 || p1.length < 6) return toast(tr('Password too short (6+ characters)', 'Password chhota hai (6+ character)'), true);
+      if (p1 !== p2) return toast(tr('Passwords do not match', 'Dono password alag hain'), true);
+      if (!sb) return toast(tr('Not connected', 'Connect nahi'), true);
+      const btn = root.querySelector('#cp-save'); btn.textContent = tr('Saving…', 'Save ho raha…'); btn.disabled = true;
+      try {
+        const { error } = await sb.auth.updateUser({ password: p1 });
+        if (error) throw error;
+        logEvent('app', tr('Password changed', 'Password badla'), 'info');
+        closeSheet(); toast(tr('Password updated ✅ — use it next login', 'Password badal gaya ✅ — agli login me use karo'));
+        if (isRecovery && state.session) await enterApp();
+      } catch (e) {
+        console.warn(e); logEvent('app', tr('Password change failed', 'Password change fail') + ': ' + msgOf(e), 'error');
+        toast(msgOf(e) || tr('Could not change password', 'Password nahi badla'), true);
+        btn.textContent = tr('Save password', 'Password save karo'); btn.disabled = false;
+      }
+    };
+  });
+}
+
 /* ============================ Export ============================ */
 function download(name, text, mime) {
   const blob = new Blob([text], { type: mime }); const url = URL.createObjectURL(blob);
@@ -1538,6 +1572,7 @@ function renderAuth() {
         <div class="field"><label>${tr('Password', 'Password')}</label><input id="au-pass" type="password" autocapitalize="off" autocorrect="off" autocomplete="current-password" placeholder="${tr('at least 6 characters', 'kam se kam 6 character')}" /></div>
         <button class="btn-primary" id="au-login">${tr('Log in', 'Login')}</button>
         <button class="btn-secondary" id="au-signup" style="width:100%;margin-top:8px">${tr('Create account', 'Naya account banao')}</button>
+        <button class="btn-ghost" id="au-forgot">${tr('Forgot password?', 'Password bhool gaye?')}</button>
         <button class="btn-ghost" id="au-recfg">${tr('Change cloud config', 'Cloud config badlo')}</button>
       </div>`;
   }
@@ -1566,6 +1601,16 @@ function renderAuth() {
     };
   } else {
     $('#au-recfg').onclick = () => { state.authStep = 'config'; renderAuth(); };
+    $('#au-forgot').onclick = async () => {
+      const email = $('#au-email').value.trim();
+      if (!email) return toast(tr('Type your email above first, then tap Forgot password', 'Pehle upar apna email daalo, phir Forgot password dabao'), true);
+      if (!sb) return toast(tr('Not connected', 'Connect nahi'), true);
+      try {
+        const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+        if (error) throw error;
+        toast(tr('Reset link sent to ', 'Reset link bhej diya: ') + email + tr(' — check your email', ' — email dekho'));
+      } catch (e) { console.warn(e); toast(msgOf(e) || tr('Could not send reset link', 'Reset link nahi bheja'), true); }
+    };
     const creds = () => ({ email: $('#au-email').value.trim(), password: $('#au-pass').value });
     $('#au-login').onclick = async () => {
       const { email, password } = creds();
@@ -1645,8 +1690,10 @@ async function start() {
     const { data } = await sb.auth.getSession();
     state.session = data ? data.session : null;
   } catch (e) { console.warn(e); }
-  sb.auth.onAuthStateChange((_ev, session) => {
+  sb.auth.onAuthStateChange((ev, session) => {
     state.session = session;
+    // Reset-link se aaya → seedha naya password poochho
+    if (ev === 'PASSWORD_RECOVERY') { openChangePassword(true); return; }
     if (!session) { state.authStep = cfgValid() ? 'login' : 'config'; renderAuth(); }
   });
   if (state.session) await enterApp(); else renderAuth();
